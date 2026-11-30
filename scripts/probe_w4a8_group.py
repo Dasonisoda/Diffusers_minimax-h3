@@ -32,6 +32,8 @@ def main():
                         help="t2va (base transformer) or ref2va (transformer_ref: image + audio reference, lip-sync)")
     parser.add_argument("--ref-image", type=Path, default=Path("outputs/w4a8_ref_inputs/person.png"))
     parser.add_argument("--ref-audio", type=Path, default=Path("outputs/w4a8_ref_inputs/vocal_5s.wav"))
+    parser.add_argument("--profile", default=None,
+                        help="H3_PROFILE の級だけで走らせる(例 lite)。指定すると、この試験の個別設定は入れない(級が正しいかの確認用)")
     parser.add_argument("--prequant-dir", type=Path, default=None,
                         help="H3_TRANSFORMER_PREQUANT_DIR (W4A8 caches to test, e.g. ones converted from Kijai's files). "
                              "vae_decoder_fp16 is symlinked from models/prequant when missing there.")
@@ -55,6 +57,10 @@ def main():
         "H3_VRAM_LIMIT_GB": str(args.limit_gb), "H3_TE_DEVICE": "", "H3_DECODE_DEVICE": "",
         "H3_KEEP_TRANSFORMER": "0", "H3_KEEP_REF2VA": "0",
     }
+    if args.profile:
+        settings = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "H3_PROFILE": args.profile,
+                    "H3_ATTN_BACKEND": "default", "H3_CACHE": "none", "H3_VRAM_LIMIT_GB": str(args.limit_gb),
+                    "H3_KEEP_TRANSFORMER": "0", "H3_KEEP_REF2VA": "0"}
     if args.vae_path:
         settings["H3_VIDEO_VAE_DIR"] = str(args.vae_path.resolve(strict=True))      # fp16 の写しなら fp16 のまま読まれる
     if args.prequant_dir:

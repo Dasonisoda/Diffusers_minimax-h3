@@ -7,6 +7,7 @@ DEVICE 定義の直後)。入れ方は `os.environ.setdefault` なので、明�
   ときだけ、総 VRAM に応じた級(`TIERS`)の既定値一式を入れる。ひとつでも指定があれば「手動」と
   みなして何も入れない(従来の運用・検証済み経路をバイト単位で変えないため)。
 - `H3_PROFILE=96gb|80gb|48gb|32gb|16gb|8gb`: その級を強制(指定済みの変数はそのまま)。
+- `H3_PROFILE=lite`: 名前でだけ選べる級(`NAMED_TIERS`)。枝刈り W4A8 + fp16 VAE をファイルから流す小さな構成。
   `H3_VRAM_LIMIT_GB` で小さいカードを模擬するときは総 VRAM が変わらないので、こちらで級を指定する。
 - `H3_PROFILE=off`: 何もしない。
 
@@ -51,6 +52,26 @@ TIERS = (
     ("16gb", 11.0, dict(_16GB)),
     ("8gb", 0.0, {**_16GB, "H3_TE_STREAM": "1", "H3_TE_DIET": "1"}),
 )
+
+# 名前で指定したときだけ使う級(総 VRAM からは選ばない)。
+#   lite: 枝刈り + comfy-kitchen W4A8 の本体(12.55GB × 2)をファイルから流し、fp16 の映像 VAE をそのシャードから流す構成
+#         (docs/w4a8-file-streaming-20261130.md、2026-11-30 に A4000 で RAM 8〜16GB 制限・VRAM 5GB 上限で実測)。
+#         キャッシュは scripts/convert_kijai_w4a8.py / scripts/convert_comfy_vae_fp16.py で作る(公開済みの小さい重みから)。
+#         H3_LEAN_BLOCK=0 が条件(省メモリ版のブロック処理が枝刈り版に未対応)。
+def _lite_env() -> dict:
+    env = {
+        **_16GB, "H3_TE_STREAM": "1", "H3_TE_DIET": "1",
+        "H3_PRUNED": "1", "H3_PRUNED_QUANT": "ck-w4a8", "H3_TRANSFORMER_QUANT": "ck-w4a8",
+        "H3_W4A8_GROUP_EXPERIMENT": "1", "H3_GROUP_STREAM": "own", "H3_GROUP_STREAM_HOST": "file",
+        "H3_GROUP_STREAM_UNITS": "block", "H3_LEAN_BLOCK": "0", "H3_FF_CHUNK": "1024",
+    }
+    vae = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "vae_fp16")
+    if os.path.isfile(os.path.join(vae, "config.json")):
+        env["H3_VIDEO_VAE_DIR"] = vae       # 無ければ公式の fp32 VAE(vae_decoder_fp16 のキャッシュ経由)で動く
+    return env
+
+
+NAMED_TIERS = {"lite": _lite_env}
 
 INFO: dict = {"mode": "unapplied"}
 
@@ -106,8 +127,16 @@ def apply() -> dict:
     explicit = [k for k in MAIN_KNOBS if k in os.environ]
     info: dict = {"requested": requested, "explicit": explicit, "applied": {}, "tier": None, "total_vram_gb": None}
 
+    if requested in NAMED_TIERS:
+        # 名前で選ぶ級は総 VRAM を見ないので、CUDA の有無に関わらず入れる(管理役の設定の確認やテストでも同じ結果になる)
+        info["mode"], info["tier"] = "forced", requested
+        for k, v in NAMED_TIERS[requested]().items():
+            if k not in os.environ:
+                os.environ[k] = v
+                info["applied"][k] = v
+
     if not torch.cuda.is_available():
-        info["mode"] = "no-cuda"
+        info["mode"] = "no-cuda" if requested not in NAMED_TIERS else info["mode"]
         INFO = info
         return info
 
@@ -115,7 +144,9 @@ def apply() -> dict:
     info["total_vram_gb"] = round(total_gb, 1)
     names = {name for name, _, _ in TIERS}
 
-    if requested in ("off", "0", "manual", "none"):
+    if requested in NAMED_TIERS:
+        pass                                     # 上で入れた
+    elif requested in ("off", "0", "manual", "none"):
         info["mode"] = "off"
     elif requested == "auto" and explicit:
         info["mode"] = "manual"
@@ -129,8 +160,8 @@ def apply() -> dict:
             info["mode"] = "forced"
         else:
             if requested != "auto":
-                logger.warning("H3_PROFILE=%r は不明です(auto / off / %s)。auto として扱います",
-                               requested, " / ".join(sorted(names)))
+                logger.warning("H3_PROFILE=%r は不明です(auto / off / %s / %s)。auto として扱います",
+                               requested, " / ".join(sorted(names)), " / ".join(sorted(NAMED_TIERS)))
             tier, env, note = tier_env(total_gb, host_ram, group_host)
             info["mode"] = "auto"
         if note:

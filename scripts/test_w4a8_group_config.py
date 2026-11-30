@@ -17,6 +17,18 @@ class W4A8GroupGuards(unittest.TestCase):
             cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_lite_profile_enables_the_w4a8_file_path(self):
+        """H3_PROFILE=lite は名前でだけ選べ、W4A8 を file で流す組を入れる(明示した変数は上書きしない)。"""
+        self.run_case("""
+from core import profile
+env = profile.NAMED_TIERS["lite"]()
+assert env["H3_PRUNED_QUANT"] == "ck-w4a8" and env["H3_GROUP_STREAM_HOST"] == "file" and env["H3_LEAN_BLOCK"] == "0"
+assert "lite" not in {n for n, _, _ in profile.TIERS}       # 総 VRAM からは選ばれない
+from core import runner as r
+assert r.H3_W4A8_GROUP_EXPERIMENT and r.H3_PRUNED and r.H3_GROUP_STREAM_HOST == "file", "lite の級が runner に入っていない"
+assert r.H3_FF_CHUNK == 2048, "明示した H3_FF_CHUNK が上書きされた"
+""", H3_PROFILE="lite", H3_FF_CHUNK="2048")
+
     def test_default_keeps_experiment_disabled(self):
         self.run_case("from core import runner as r; assert not r.H3_W4A8_GROUP_EXPERIMENT")
 

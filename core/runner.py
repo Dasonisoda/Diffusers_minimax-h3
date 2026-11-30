@@ -824,6 +824,11 @@ if H3_TE_PROJ:
 # docstring's "cast to bf16 causes ~20dB volume loss" warning is specifically about
 # audio_vae and does not apply here.
 H3_VIDEO_VAE_FP16 = os.environ.get("H3_VIDEO_VAE_FP16", "0").strip() == "1"
+# 映像 VAE をローカルの diffusers 形式のディレクトリから読む(2026-11-30)。scripts/prepare_h3_light_vae.py が書く fp16 の写し
+# (5.2GB。公式の fp32 10.4GB の半分)を指す用途。fp16 で保存されていれば fp16 のまま読み(fp32 に広げない。
+# AutoencoderKLMiniMaxH3 の _keep_in_fp32_modules を読む間だけ外す)、file モードのデコーダはそのシャードから直接流す
+# (vae_decoder_fp16 のキャッシュも要らない)。空(既定)なら公式リポジトリの vae(fp32)。audio_vae は対象外(fp32 のまま)。
+H3_VIDEO_VAE_DIR = os.environ.get("H3_VIDEO_VAE_DIR", "").strip()
 
 # "fbc" (default; A/B verified 2026-08-04: threshold 0.05 gives -25% denoise time with
 # near-identical output -- PSNR 31.8-34.3dB vs no-cache, audio corr 0.979, no visible drift.
@@ -1170,7 +1175,10 @@ if H3_PRUNED and H3_TRANSFORMER_QUANT not in ("int8", "ck-w4a8"):
         "方式は H3_PRUNED_QUANT で選ぶ。H3_TRANSFORMER_QUANT は t2va 側/両常駐/LOWVRAM の"
         "経路を決める別軸で、pruned との組み合わせは int8 のみ検証済み)。"
     )
-if H3_PRUNED and H3_LOWVRAM_GROUP:
+H3_W4A8_GROUP_EXPERIMENT = os.environ.get("H3_W4A8_GROUP_EXPERIMENT", "0").strip() == "1"
+if H3_PRUNED and H3_LOWVRAM_GROUP and not (
+    H3_W4A8_GROUP_EXPERIMENT and H3_TRANSFORMER_QUANT == "ck-w4a8"
+):
     raise RuntimeError(
         "H3_PRUNED=1 と H3_LOWVRAM=group は併用できません(group offload 経路の "
         "pruned 対応は未実装。pruned は常駐 19.6GB なので group が必要な場面も薄い)。"
@@ -4539,7 +4547,30 @@ class MiniMaxH3Runner:
         # video VAE must stay fp32 (decode step applies its own fp16 autocast);
         # audio VAE must stay fp32 end-to-end (bf16 causes ~20dB volume loss, see
         # module docstring / handoff doc).
-        self._pipe.load_components(names=["vae", "audio_vae"], dtype=torch.float32)
+        vae_dir, vae_fp16_source = self._video_vae_source()
+        if vae_dir is not None:
+            spec = self._pipe._component_specs["vae"]
+            spec.pretrained_model_name_or_path = str(vae_dir)
+            spec.subfolder = ""
+        if vae_fp16_source and H3_VIDEO_VAE_FP16:
+            # fp16 で保存された VAE(H3_VIDEO_VAE_DIR)は fp16 のまま読む。AutoencoderKLMiniMaxH3 は
+            # `_keep_in_fp32_modules = [encoder, decoder, ...]` で torch_dtype=float16 を無視して fp32 に広げる
+            # (10.4GB の匿名メモリ。RAM 16GB の PC では OOM、2026-11-30 実測)ので、読む間だけ外す。
+            from diffusers import AutoencoderKLMiniMaxH3
+
+            keep = AutoencoderKLMiniMaxH3._keep_in_fp32_modules
+            AutoencoderKLMiniMaxH3._keep_in_fp32_modules = []
+            try:
+                self._pipe.load_components(names=["vae"], dtype=torch.float16)
+            finally:
+                AutoencoderKLMiniMaxH3._keep_in_fp32_modules = keep
+            self._pipe.load_components(names=["audio_vae"], dtype=torch.float32)
+            logger.info("video vae loaded as %s from %s (H3_VIDEO_VAE_DIR, fp16 source, no fp32 upcast)",
+                        next(self._pipe.vae.decoder.transformer_blocks[0].parameters()).dtype, vae_dir)
+        else:
+            if vae_fp16_source:
+                logger.warning("H3_VIDEO_VAE_DIR の VAE は fp16 ですが H3_VIDEO_VAE_FP16=0 なので fp32 に広げて読みます(RAM +5GB)")
+            self._pipe.load_components(names=["vae", "audio_vae"], dtype=torch.float32)
         # audio_vae の attention は「native」に固定する。
         #
         # `MiniMaxH3AudioAttnProcessor` は `backend=self._attention_backend`(既定 None)で
@@ -4569,11 +4600,16 @@ class MiniMaxH3Runner:
                 # file モード: デコーダブロックは fp16 のキャッシュから流すので、写しを RAM に持たない
                 from core import vaecache
 
-                self._vae_cache_file = vaecache.ensure_cache(self._pipe.vae, H3_TRANSFORMER_PREQUANT_DIR / "vae_decoder_fp16")
+                block_dtype = next(self._pipe.vae.decoder.transformer_blocks[0].parameters()).dtype
+                if vae_fp16_source and block_dtype == torch.float16:
+                    # 原本が fp16 のシャード: 写し(vae_decoder_fp16)を作らず、そのシャードから直接流す
+                    self._vae_cache_files = vaecache.shard_files(vae_dir)
+                else:
+                    self._vae_cache_files = [vaecache.ensure_cache(self._pipe.vae, H3_TRANSFORMER_PREQUANT_DIR / "vae_decoder_fp16")]
                 freed = vaecache.detach_blocks(self._pipe.vae)
                 vaecache.cast_except_blocks(self._pipe.vae, torch.float16)
-                logger.info("video vae cast to float16 except the decoder blocks (%.2f GiB fp32 left in the files, "
-                            "streamed from %s) in %.2fs", freed, self._vae_cache_file, time.time() - t_cast)
+                logger.info("video vae cast to float16 except the decoder blocks (%.2f GiB left in the files, "
+                            "streamed from %s) in %.2fs", freed, [p.name for p in self._vae_cache_files], time.time() - t_cast)
                 _orig_vae_decode = self._pipe.vae.decode
 
                 def _decode_with_file_streamer(z, *args, _orig=_orig_vae_decode, **kwargs):
@@ -4775,6 +4811,17 @@ class MiniMaxH3Runner:
         if not to_cpu:
             torch.cuda.synchronize()
 
+    def _video_vae_source(self) -> tuple[Path | None, bool]:
+        """H3_VIDEO_VAE_DIR(ローカルの diffusers 形式の映像 VAE)と、それが fp16 で保存されているか。未指定なら (None, False)。"""
+        if not H3_VIDEO_VAE_DIR:
+            return None, False
+        from core import vaecache
+
+        vae_dir = Path(H3_VIDEO_VAE_DIR).expanduser()
+        if not (vae_dir / "config.json").is_file() or not vaecache.shard_files(vae_dir):
+            raise FileNotFoundError(f"H3_VIDEO_VAE_DIR={vae_dir}: config.json と *.safetensors のある diffusers 形式の VAE ディレクトリが要ります")
+        return vae_dir, vaecache.source_is_fp16(vae_dir)
+
     def _vae_file_mode(self) -> bool:
         """VAE デコーダブロックを fp16 キャッシュのファイルから流す(H3_GROUP_STREAM_HOST=file のとき。常に流す)。"""
         return bool(H3_LOWVRAM_GROUP and H3_GROUP_STREAM == "own" and not H3_VAE_PINNED and TE_QUANT == "bnb-4bit"
@@ -4922,7 +4969,7 @@ class MiniMaxH3Runner:
             floor = act_gib + out_gib + H3_VAE_DECODER_RESIDENT_MARGIN_GB
             if k > 0:
                 resident = filestream.ResidentLoader(
-                    blocks[:k], DEVICE, names_root=vae, files=[self._vae_cache_file], label="vae.decoder[:%d]" % k,
+                    blocks[:k], DEVICE, names_root=vae, files=self._vae_cache_files, label="vae.decoder[:%d]" % k,
                     min_driver_free_gib=0.0 if H3_VAE_DECODER_RESIDENT == "1" else floor)
                 k = resident.n_units_loaded
                 if k == 0:
@@ -4935,7 +4982,7 @@ class MiniMaxH3Runner:
                 return
             if k > 0:
                 streamer = filestream.FileBlockStreamer(
-                    blocks[k:], DEVICE, root=vae.decoder, names_root=vae, files=[self._vae_cache_file],
+                    blocks[k:], DEVICE, root=vae.decoder, names_root=vae, files=self._vae_cache_files,
                     label="vae.decoder[%d:]" % k, drop_units=H3_GROUP_STREAM_DROP_UNITS, ring=H3_GROUP_STREAM_RING)
                 self._vae_streamer = filestream.SplitDecoder(resident, streamer)
                 self._vae_streamer_transient = True
@@ -4949,14 +4996,14 @@ class MiniMaxH3Runner:
             # Windows ではデコーダ 4.5GB のピン留めが病的に遅い(_group_stream_host_hint のコメント参照)ので file 経路に落とす
             self._vae_streamer = _bs.BlockStreamer(
                 vae.decoder.transformer_blocks, DEVICE, window=2, root=vae.decoder, pin=True,
-                source_files=[self._vae_cache_file], names_root=vae)
+                source_files=self._vae_cache_files, names_root=vae)
             self._vae_streamer_transient = True
             logger.info("vae.decoder: pinned from the fp16 cache for this decode (budget %.1f GiB >= %.1f needed, "
                         "output ~%.1f GiB) %s", budget, need, out_gib, self._vae_streamer.describe())
         else:
             self._vae_streamer = filestream.FileBlockStreamer(
                 vae.decoder.transformer_blocks, DEVICE, root=vae.decoder, names_root=vae,
-                files=[self._vae_cache_file], label="vae.decoder", drop_units=H3_GROUP_STREAM_DROP_UNITS,
+                files=self._vae_cache_files, label="vae.decoder", drop_units=H3_GROUP_STREAM_DROP_UNITS,
                 ring=H3_GROUP_STREAM_RING)
             self._vae_streamer_transient = False
             logger.info("vae.decoder: file streamer for this decode (RAM budget %.1f GiB, pinned needs %.1f%s, output ~%.1f GiB) %s",
@@ -5474,6 +5521,46 @@ class MiniMaxH3Runner:
             if streamer is not None:
                 logger.info("%s: block streamer released (%.1f GiB unpinned)", key, streamer.release())
 
+    def _load_w4a8_experiment_transformer(self, cache_dir: Path, label: str, progress: ProgressState | None = None):
+        """H3_W4A8_GROUP_EXPERIMENT: 枝刈り + comfy-kitchen W4A8 の量子化済みキャッシュ(12.55GB)を CPU 側に読んで返す
+        (`transformer` も `transformer_ref` も同じ形式・同じ鍵)。GPU には丸ごと載せない(既存のストリーマが W4A8 の
+        バッファをそのまま流す)。
+
+        - host=pinned: 従来どおり .pt を読む(ホスト RAM に展開し、ストリーマがピン留めする。RAM 48GB 級向け)
+        - host=file(2026-11-30): .pt を 1 回だけ同名の safetensors に変換し、mmap のまま assign して
+          `_prequant_files[label]` に登録する。core/filestream.py がそこからブロックを流す(RAM 16GB の PC 向け)。
+        """
+        host = self._group_stream_host_hint()
+        if (H3_GROUP_STREAM != "own" or host not in ("pinned", "file")
+                or H3_GROUP_STREAM_UNITS != "block" or H3_LEAN_BLOCK):
+            raise ValueError("W4A8 group experiment requires own/(pinned|file)/block streaming and H3_LEAN_BLOCK=0")
+        from core import pruned as pruned_mod
+
+        pt_path = cache_dir / "pruned_ck_w4a8_state.pt"
+        st_path = pruned_mod.cache_safetensors_path(cache_dir, "ck-w4a8")
+        if not (pt_path.is_file() or st_path.is_file()):
+            raise FileNotFoundError(f"Existing W4A8 cache required ({label}): {cache_dir} "
+                                    "(pruned_ck_w4a8_state.pt or .safetensors; scripts/convert_kijai_w4a8.py makes one "
+                                    "from Kijai/MiniMax-H3-experimental's w4a8_mixed files)")
+        snapshot = pruned_mod.pruned_snapshot_dir(H3_PRUNED_REPO, weights=False)
+        if host != "file" and pt_path.is_file():
+            return pruned_mod.load_pruned_ref_from_cache(cache_dir, snapshot, CPU, H3_PRUNED_CONVROT_GROUP, quant="ck-w4a8")
+        if not st_path.is_file():
+            if progress:
+                progress.update(phase="loading_transformer",
+                                message=f"{label} の量子化済みキャッシュをファイル転送用に変換中(初回のみ)...")
+            pruned_mod.convert_cache_to_safetensors(cache_dir, "ck-w4a8")
+        # safetensors だけのキャッシュ(scripts/convert_kijai_w4a8.py の出力)は pinned でも mmap で読む
+        # (blockstream がピン留めバッファへ写すので、読み込み時に RAM へ展開する必要はない)
+        tr = pruned_mod.load_pruned_from_safetensors(cache_dir, snapshot, CPU, H3_PRUNED_CONVROT_GROUP, quant="ck-w4a8")
+        if host != "file":
+            return tr
+        files = getattr(self, "_prequant_files", None)
+        if files is None:
+            self._prequant_files = files = {}
+        files[label] = [st_path]        # _resolve_group_stream_host(label) の読み元
+        return tr
+
     def _ensure_transformer_group(self, progress: ProgressState | None = None):
         """`H3_LOWVRAM_GROUP` ("group" mode) transformer loading: CPU-resident int8 +
         diffusers block-level group offload, for 24-32GB-class cards.
@@ -5546,7 +5633,8 @@ class MiniMaxH3Runner:
         # 量子化済みキャッシュは mmap で読む(RAM に展開しない)ので、file で流すなら大きな RAM は要らない。
         # ピン留めする(pinned)か、キャッシュが無くて bf16 から量子化するときだけ従来のガードを通す。
         prequant_ready = H3_TRANSFORMER_PREQUANT and (self._transformer_prequant_dir(is_ref=False) / "config.json").exists()
-        if not (prequant_ready and self._group_stream_host_hint() == "file"):
+        w4a8_experiment = H3_W4A8_GROUP_EXPERIMENT and H3_TRANSFORMER_QUANT == "ck-w4a8"
+        if not ((prequant_ready or w4a8_experiment) and self._group_stream_host_hint() == "file"):
             self._check_group_offload_ram_guard()
         if progress:
             progress.update(phase="loading_transformer", message="transformer (group offload) をロード中...")
@@ -5561,7 +5649,10 @@ class MiniMaxH3Runner:
         # 2026-11-15: 量子化済みキャッシュ (models/prequant/transformer_int8) があればそれを CPU に読む
         # (bf16 原本が HF キャッシュに無くても動く。他モードと同じ fail-open)。無ければ従来の
         # bf16 ロード + その場量子化。
-        if not (H3_TRANSFORMER_PREQUANT and self._load_transformer_from_prequant(
+        if w4a8_experiment:
+            self._pipe.transformer = self._load_w4a8_experiment_transformer(
+                H3_TRANSFORMER_PREQUANT_DIR / "transformer_base_pruned_ck_w4a8", "transformer", progress)
+        elif not (H3_TRANSFORMER_PREQUANT and self._load_transformer_from_prequant(
                 self._transformer_prequant_dir(is_ref=False), is_ref=False, progress=progress, device=CPU)):
             self._pipe.load_components(
                 names=["transformer"],
@@ -5578,8 +5669,8 @@ class MiniMaxH3Runner:
             )
         t1 = time.time()
         logger.info(
-            "transformer loaded to CPU (int8, group-offload target) in %.1fs. ram=%s",
-            t1 - t0, ram_gb(),
+            "transformer loaded to CPU (%s, group-offload target) in %.1fs. ram=%s",
+            H3_TRANSFORMER_QUANT, t1 - t0, ram_gb(),
         )
         if H3_TURBO_LORA:
             # ストリーマ構築より前に巻く(lora_a / lora_b をストリーマの転送対象に入れるため)。pinned ではブロックと
@@ -5971,7 +6062,10 @@ class MiniMaxH3Runner:
         # base 側(_ensure_transformer_group)と同じ: 量子化済みキャッシュを file で流すなら RAM ガードは不要。
         # file 構成でキャッシュが無いときは、bf16(66GB)の取得 + RAM 上での量子化に落ちて確実に失敗するので、
         # 作り方を示して先に止める(低 RAM の PC で Ref2VA / Ref2I を使うには prepare_lowvram.py --ref が要る)。
-        prequant_ready = H3_TRANSFORMER_PREQUANT and (self._transformer_prequant_dir(is_ref=True) / "config.json").exists()
+        # 2026-11-30: W4A8 の実験経路(枝刈り + ck-w4a8 の transformer_ref キャッシュ)も base と同じく pinned / file で流す。
+        w4a8_experiment = H3_W4A8_GROUP_EXPERIMENT and H3_TRANSFORMER_QUANT == "ck-w4a8"
+        prequant_ready = w4a8_experiment or (
+            H3_TRANSFORMER_PREQUANT and (self._transformer_prequant_dir(is_ref=True) / "config.json").exists())
         if self._group_stream_host_hint() == "file" and not prequant_ready:
             raise RuntimeError(
                 "Ref2VA / Ref2I needs the int8 cache of transformer_ref "
@@ -5992,7 +6086,11 @@ class MiniMaxH3Runner:
             Int8WeightOnlyConfig(version=2, set_inductor_config=False),
             modules_to_not_convert=H3_INT8_MODULES_TO_NOT_CONVERT,
         )
-        if not (H3_TRANSFORMER_PREQUANT and self._load_transformer_from_prequant(
+        if w4a8_experiment:
+            # transformer_ref_pruned_ck_w4a8(H3_PRUNED かつ ck-w4a8 のときの _transformer_prequant_dir(is_ref=True))
+            self._pipe_ref.transformer_ref = self._load_w4a8_experiment_transformer(
+                self._transformer_prequant_dir(is_ref=True), "transformer_ref", progress)
+        elif not (H3_TRANSFORMER_PREQUANT and self._load_transformer_from_prequant(
                 self._transformer_prequant_dir(is_ref=True), is_ref=True, progress=progress, device=CPU)):
             self._pipe_ref.load_components(
                 names=["transformer_ref"],
@@ -6009,8 +6107,8 @@ class MiniMaxH3Runner:
             )
         t1 = time.time()
         logger.info(
-            "transformer_ref loaded to CPU (int8, group-offload target) in %.1fs. ram=%s",
-            t1 - t0, ram_gb(),
+            "transformer_ref loaded to CPU (%s, group-offload target) in %.1fs. ram=%s",
+            H3_TRANSFORMER_QUANT, t1 - t0, ram_gb(),
         )
         if H3_TURBO_LORA:
             # base 側と同じ: ストリーマ構築より前に巻く(file では LoRA は GPU 常駐、約 1.2GB)

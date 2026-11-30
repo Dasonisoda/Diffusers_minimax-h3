@@ -605,6 +605,9 @@ def load_pruned_ref_from_cache(
     spec = get_quant_spec(quant)
     if not spec.cacheable:
         raise RuntimeError(f"H3_PRUNED_QUANT={spec.name!r} はキャッシュ対象外です(呼び出し側のバグ)")
+    if spec.kitchen and not (cache_dir / spec.state_filename).is_file() and cache_safetensors_path(cache_dir, quant).is_file():
+        # 2026-11-30: safetensors だけのキャッシュ(scripts/convert_kijai_w4a8.py の出力、または .pt を消したあと)も読める
+        return load_pruned_from_safetensors(cache_dir, snapshot, device, group_size, quant)
     mod = load_pruned_module(snapshot)
     t0 = time.time()
     cls = mod.MiniMaxH3PrunedTransformer3DModel
@@ -622,6 +625,97 @@ def load_pruned_ref_from_cache(
         "pruned transformer_ref loaded from prequantized cache in %.1fs "
         "(%s, quant=%s, convrot re-marked=%d)", time.time() - t0, cache_dir, spec.name, n,
     )
+    return tr
+
+
+# ---- 量子化済みキャッシュの safetensors 版(H3_GROUP_STREAM_HOST=file 用、2026-11-30) -------------------
+#
+# `save_pruned_ref_cache` は torchao のテンソルサブクラスを含みうるので pickle(torch.save)で保存するが、
+# ck-w4a8 のキャッシュは素のテンソルだけ(int8 の qdata、fp8 の s_rel、f32 の s_channel / codebook、bf16 の
+# norm / adaln_proj、f32 の folded_bias / table など、2026-11-30 に全 1537 件を確認)なので safetensors に
+# 書ける。core/filestream.py はファイル内のオフセットを safetensors のヘッダから引くので、file で流すには
+# この形式が要る。.pt からの変換は 1 回だけ(読みは mmap、書きは逐次)で、.pt は消さない(pinned 経路は従来どおり
+# .pt を読む)。
+
+
+def cache_safetensors_path(cache_dir: Path, quant: str = DEFAULT_PRUNED_QUANT) -> Path:
+    spec = get_quant_spec(quant)
+    if not spec.cacheable:
+        raise RuntimeError(f"H3_PRUNED_QUANT={spec.name!r} はキャッシュ対象外です(呼び出し側のバグ)")
+    return cache_dir / (Path(spec.state_filename).stem + ".safetensors")
+
+
+def convert_state_dict_to_safetensors(sd: dict, dst: Path, metadata: dict | None = None) -> int:
+    """素のテンソルだけの state_dict を safetensors に書く(一時ファイルに書いて置き換える)。書いたテンソル数を返す。
+
+    safetensors はストレージを共有するテンソルを拒むので、重なるものは写してから書く。テンソルサブクラス
+    (torchao の Int8Tensor など)は書けないので明確に落とす(ck-w4a8 以外の方式は対象外)。"""
+    from safetensors.torch import save_file
+
+    plain: dict[str, torch.Tensor] = {}
+    seen: set[tuple[int, int]] = set()
+    for key, value in sd.items():
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"{key}: テンソルではありません({type(value).__name__})")
+        if type(value) is not torch.Tensor and not isinstance(value, torch.nn.Parameter):
+            raise TypeError(f"{key}: テンソルサブクラス {type(value).__name__} は safetensors に書けません")
+        t = value.detach().contiguous()
+        ident = (t.untyped_storage().data_ptr(), t.data_ptr())
+        if ident in seen or t.untyped_storage().nbytes() != t.numel() * t.element_size():
+            t = t.clone()
+        seen.add(ident)
+        plain[key] = t
+    tmp = dst.with_name(dst.name + ".tmp")
+    save_file(plain, str(tmp), metadata={k: str(v) for k, v in (metadata or {}).items()})
+    tmp.replace(dst)
+    return len(plain)
+
+
+def convert_cache_to_safetensors(cache_dir: Path, quant: str = DEFAULT_PRUNED_QUANT) -> Path:
+    """`<cache_dir>/<state>.pt` を同名の .safetensors に変換する(既にあればそのまま返す)。"""
+    spec = get_quant_spec(quant)
+    dst = cache_safetensors_path(cache_dir, quant)
+    if dst.is_file():
+        return dst
+    src = cache_dir / spec.state_filename
+    if not src.is_file():
+        raise FileNotFoundError(f"量子化済みキャッシュがありません: {src}")
+    t0 = time.time()
+    sd = torch.load(str(src), map_location="cpu", mmap=True, weights_only=False)
+    n = convert_state_dict_to_safetensors(
+        sd, dst, metadata={"format": "pt", "source": src.name, "quant_config": spec.meta_quant_config})
+    logger.info("pruned cache converted to safetensors for file streaming: %s (%d tensors, %.1f GB, %.0fs)",
+                dst, n, dst.stat().st_size / 1e9, time.time() - t0)
+    return dst
+
+
+def load_pruned_from_safetensors(cache_dir: Path, snapshot: Path, device, group_size: int,
+                                 quant: str = DEFAULT_PRUNED_QUANT):
+    """`load_pruned_ref_from_cache` の safetensors 版: テンソルを mmap のまま assign するので RAM に展開しない
+    (device が CPU のとき)。file で流す経路は、この後 core/filestream.py がブロックの参照をプレースホルダに替えて
+    mmap を手放す。ck-w4a8(kitchen)以外の方式は safetensors に書けないので対象外。"""
+    from accelerate import init_empty_weights
+    from safetensors import safe_open
+
+    spec = get_quant_spec(quant)
+    if not spec.kitchen:
+        raise RuntimeError(f"H3_PRUNED_QUANT={spec.name!r} の safetensors キャッシュは未対応です(ck-w4a8 のみ)")
+    path = cache_safetensors_path(cache_dir, quant)
+    mod = load_pruned_module(snapshot)
+    t0 = time.time()
+    cls = mod.MiniMaxH3PrunedTransformer3DModel
+    config = cls.load_config(str(cache_dir))
+    with init_empty_weights():
+        tr = cls.from_config(config)
+    n_shell = _install_kitchen_shells(tr)
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        sd = {k: f.get_tensor(k) for k in f.keys()}
+    tr.load_state_dict(sd, assign=True)
+    for param in tr.parameters():
+        param.requires_grad_(False)
+    tr = tr.to(device)
+    logger.info("pruned transformer loaded from safetensors cache (mmap) in %.1fs (%s, quant=%s, kitchen shells=%d, "
+                "%d tensors)", time.time() - t0, path, spec.name, n_shell, len(sd))
     return tr
 
 

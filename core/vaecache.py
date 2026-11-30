@@ -20,6 +20,33 @@ import torch
 logger = logging.getLogger("minimax_h3.vaecache")
 
 CACHE_FILE = "decoder_blocks_fp16.safetensors"
+BLOCK_PREFIX = "decoder.transformer_blocks."
+
+
+def shard_files(vae_dir: Path) -> list[Path]:
+    """diffusers 形式の VAE ディレクトリの safetensors(1 つか、数 GB ごとのシャード)。"""
+    return sorted(Path(vae_dir).glob("*.safetensors"))
+
+
+def source_is_fp16(vae_dir: Path) -> bool:
+    """ディレクトリの VAE が fp16 で保存されているか(デコーダブロックのテンソルが全部 F16)。
+    scripts/prepare_h3_light_vae.py の写し(5.2GB)を見分けて、fp16 のまま読む・そのまま流すために使う(2026-11-30)。
+    シャードが無い、ブロックのテンソルが無いときは False。"""
+    import json
+    import struct
+
+    seen, n = False, 0
+    for path in shard_files(vae_dir):
+        with open(path, "rb") as f:
+            size = struct.unpack("<Q", f.read(8))[0]
+            header = json.loads(f.read(size))
+        for key, ent in header.items():
+            if key.startswith(BLOCK_PREFIX):
+                seen = True
+                if ent.get("dtype") != "F16":
+                    return False
+                n += 1
+    return seen and n > 0
 
 
 def _meta(vae) -> dict:

@@ -115,7 +115,10 @@ def slot_names(unit: torch.nn.Module, prefix: str) -> list[str | None]:
                     if isinstance(getattr(owner, attr, None), torch.Tensor):
                         names.append(None if nested else {"absmax": full + ".absmax", "code": full + ".quant_map"}.get(attr))
     for bname, _ in unit.named_buffers(recurse=True):
-        names.append(prefix + bname)
+        # バッファも `.base` を外す: comfy-kitchen W4A8 の Linear(core/pruned.py CKW4A8Linear)は量子化済みの重みを
+        # パラメータではなくバッファ(qdata / s_rel / s_channel / codebook)で持つので、turbo LoRA で巻かれると
+        # `<mod>.base.qdata` になる。ファイル側は `<mod>.qdata`(2026-11-30)。
+        names.append(prefix + canon(bname))
     return names
 
 
@@ -523,7 +526,11 @@ class FileBlockStreamer:
         if self.bufs:
             return
         for _ in range(self.ring):
-            buf = torch.empty(max(self.unit_bytes, _ALIGN), dtype=torch.uint8)
+            # inference_mode の中で作ると「推論テンソル」になり、読みスレッド(inference_mode はスレッドごと)での
+            # `copy_`(ファイルに無い LoRA をホスト RAM から受け皿へ写す)が拒まれる(2026-11-30 に、生成の中で初めて
+            # transformer を読む経路で実測)。受け皿は普通のテンソルとして作る。
+            with torch.inference_mode(False):
+                buf = torch.empty(max(self.unit_bytes, _ALIGN), dtype=torch.uint8)
             err = torch.cuda.cudart().cudaHostRegister(buf.data_ptr(), buf.numel(), 0)
             if int(err) != 0:
                 raise RuntimeError(f"cudaHostRegister failed ({err}): not enough lockable host memory?")

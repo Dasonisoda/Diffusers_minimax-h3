@@ -3852,9 +3852,19 @@ def align_num_frames(num_frames: int) -> int:
     return num_frames
 
 
+# 上限(MAX_SECONDS × FPS = 360)を超えない最大の 17n+5(= 345 フレーム、14.375 秒)。15 秒を頼むと 360 → 切り上げで 362(15.083 秒)に
+# なり、diffusers の上限検査(before_denoise / before_encoder の max_duration)に落ちるので、上限を超えるときだけ切り下げる(2026-12-01)。
+MAX_NUM_FRAMES = int(MAX_SECONDS * FPS) - ((int(MAX_SECONDS * FPS) - 5) % 17)
+
+
+def clamp_num_frames(num_frames: int) -> int:
+    """17n+5 に切り上げ、上限を超えるならその下の 17n+5(MAX_NUM_FRAMES)にする。"""
+    return min(align_num_frames(num_frames), MAX_NUM_FRAMES)
+
+
 def seconds_to_num_frames(seconds: float) -> int:
     seconds = max(MIN_SECONDS, min(MAX_SECONDS, seconds))
-    return align_num_frames(round(seconds * FPS))
+    return clamp_num_frames(round(seconds * FPS))
 
 
 # デコード結果 (fp32 の全長テンソル) を uint8 の numpy 配列にするときの、一度に処理する
@@ -3991,7 +4001,7 @@ def _num_frames_from_audio_reference(references: list, fps: int) -> int:
             "`from_file()` で読み込んだ参照は必ず sample_rate を持つはずです。"
         )
     num_samples = waveform.shape[-1]
-    return align_num_frames(round(num_samples / sample_rate * fps))
+    return clamp_num_frames(round(num_samples / sample_rate * fps))     # 15 秒を超える音声でも上限に収める(音声自体は上流が切り詰める)
 
 
 def _build_vocal_lock_latents(pipe, references: list, actual_num_frames: int) -> torch.Tensor | None:
